@@ -70,6 +70,15 @@ corm.UpdateRow(&DomainUser{
 }, true, map[string]bool{"Name": true}) // Returns error
 ```
 
+Use `UpdateRowReturning` to read the updated row from the same PostgreSQL statement. It returns the model value and preserves database errors, including `sql.ErrNoRows` when the row is missing.
+
+```go
+row, err := corm.UpdateRowReturning(&DomainUser{Id: 1, Name: "NewUserName"}, true, map[string]bool{"Name": true})
+```
+
+For models with a position column, select ordinary fields explicitly. Use `UpdateRow` for position changes.
+
+Run the PostgreSQL tests with `TEST_DATABASE_DSN` set to a test database.
 ### Deleting Rows
 
 ```go

@@ -174,61 +174,93 @@ func (c *CORM) DeleteRows(s interface{}, fieldNames map[string]bool) error {
 	return nil
 }
 
+type rowUpdate struct {
+	id           int64
+	columns      []string
+	args         []interface{}
+	movePosition bool
+}
+
+func prepareRowUpdate(table Table, onlyFields bool, fieldNames map[string]bool) rowUpdate {
+	var update rowUpdate
+	for _, column := range table.Columns {
+		if column.Name == "id" {
+			update.id, _ = column.Value.(int64)
+			continue
+		}
+		if onlyFields && !fieldNames[column.FieldName] {
+			continue
+		}
+		if column.IsPosition {
+			update.movePosition = true
+			continue
+		}
+		update.columns = append(update.columns, column.Name)
+		update.args = append(update.args, column.Value)
+	}
+	for _, foreignKey := range table.FKeys {
+		if onlyFields && !fieldNames[foreignKey.FieldName] {
+			continue
+		}
+		update.columns = append(update.columns, foreignKey.ColumnName)
+		update.args = append(update.args, foreignKey.ColumnValue)
+	}
+	return update
+}
+
+func (update rowUpdate) statement(tableName string) (string, []interface{}, error) {
+	if update.id == 0 {
+		return "", nil, errors.New("no row id")
+	}
+	if len(update.columns) == 0 {
+		return "", nil, errors.New("no fields to update")
+	}
+	query := fmt.Sprintf("UPDATE %s SET %s WHERE id = $%d", tableName,
+		ValuesEqualPlaceholders(update.columns), len(update.args)+1)
+	return query, append(update.args, update.id), nil
+}
+
 func (c *CORM) UpdateRow(s interface{}, onlyFields bool, fieldNames map[string]bool) error {
 	table, err := c.GetTable(s)
 	if err != nil {
 		return err
 	}
-	var names []string
-	var values []interface{}
-	var itemId int64
-	var updatePos bool
-	for _, v := range table.Columns {
-		if v.Name == "id" {
-			itemId = v.Value.(int64)
-			continue
+	update := prepareRowUpdate(table, onlyFields, fieldNames)
+	if update.movePosition {
+		if err := c.MovePosition(table); err != nil || len(fieldNames) == 1 {
+			return err
 		}
-		if onlyFields && !fieldNames[v.FieldName] {
-			continue
-		}
-		if v.IsPosition {
-			err = c.MovePosition(table)
-			if err != nil {
-				return err
-			}
-			if len(fieldNames) == 1 {
-				return nil
-			}
-			continue
-		}
-		names = append(names, v.Name)
-		values = append(values, v.Value)
 	}
-
-	if itemId == 0 {
-		return errors.New("no row id")
-	}
-
-	for _, v := range table.FKeys {
-		if onlyFields && !fieldNames[v.FieldName] {
-			continue
-		}
-		names = append(names, v.ColumnName)
-		values = append(values, v.ColumnValue)
-	}
-	if len(names) == 0 {
-		if updatePos {
-			return nil
-		}
-		return errors.New("no fields to update")
-	}
-	sqlReq := fmt.Sprintf("UPDATE %s SET %s WHERE id = %d;", table.Name, ValuesEqualPlaceholders(names), itemId)
-	_, err = c.db.Exec(sqlReq, values...)
+	query, args, err := update.statement(table.Name)
 	if err != nil {
 		return err
 	}
+	_, err = c.db.Exec(query, args...)
+	return err
+}
 
-	return nil
+// UpdateRowReturning updates ordinary fields and returns the row from PostgreSQL.
+// Specify selected fields with onlyFields for models with a position column.
+// Use UpdateRow to move a row. A missing row returns sql.ErrNoRows.
+func (c *CORM) UpdateRowReturning(s interface{}, onlyFields bool, fieldNames map[string]bool) (interface{}, error) {
+	table, err := c.GetTable(s)
+	if err != nil {
+		return nil, err
+	}
+	update := prepareRowUpdate(table, onlyFields, fieldNames)
+	if update.movePosition {
+		return nil, errors.New("position updates require UpdateRow")
+	}
+	query, args, err := update.statement(table.Name)
+	if err != nil {
+		return nil, err
+	}
+	columns, targets, result := prepareRowScan(table)
+	row := c.db.QueryRow(query+" RETURNING "+strings.Join(columns, ", "), args...)
+	if err := row.Scan(targets...); err != nil {
+		return nil, err
+	}
+	return result.Interface(), nil
 }
 
 // rarely used
@@ -318,70 +350,46 @@ func (c *CORM) GetDataAll(s interface{}, asMap bool) (interface{}, error) {
 	return res, nil
 }
 
+func prepareRowScan(table Table) (columns []string, targets []interface{}, result reflect.Value) {
+	result = reflect.New(reflect.TypeOf(table.Instance)).Elem()
+	for _, column := range table.Columns {
+		columns = append(columns, column.Name)
+		targets = append(targets, result.FieldByName(column.FieldName).Addr().Interface())
+	}
+	for _, foreignKey := range table.FKeys {
+		name := foreignKey.ColumnName
+		if foreignKey.IsNull {
+			name = fmt.Sprintf("COALESCE(%s, 0)", name)
+		}
+		parent := reflect.New(foreignKey.Type)
+		result.FieldByName(foreignKey.FieldName).Set(parent)
+		columns = append(columns, name)
+		targets = append(targets, parent.Elem().FieldByName("Id").Addr().Interface())
+	}
+	return columns, targets, result
+}
+
 func (c *CORM) GetDataById(s interface{}, id int64) (interface{}, error) {
 	table, err := c.GetTable(s)
 	if err != nil {
 		return nil, err
 	}
-	var names []string
-	var itemId interface{}
-	var ptrs []interface{}
-
-	for _, v := range table.Columns {
-		if v.Name == "id" {
-			itemId = v.Value
+	var itemID interface{}
+	for _, column := range table.Columns {
+		if column.Name == "id" {
+			itemID = column.Value
 		}
 	}
 	if id != 0 {
-		itemId = id
+		itemID = id
 	}
-	indirect := reflect.ValueOf(table.Instance)
-	newIndirect := reflect.New(indirect.Type()).Elem()
-
-	for i := 0; i < newIndirect.NumField(); i++ {
-		f := newIndirect.Field(i)
-		t := newIndirect.Type().Field(i)
-		tag, ok := t.Tag.Lookup("customsql")
-		if !ok || tag == "" {
-			continue
-		}
-		if f.Kind() == reflect.Ptr {
-			for _, v := range table.FKeys {
-				if t.Name != v.FieldName {
-					continue
-				}
-				newValPkey := reflect.New(v.Type)
-				f2 := newValPkey.Elem().FieldByName("Id")
-				ptrs = append(ptrs, f2.Addr().Interface())
-				name := v.ColumnName
-				if v.IsNull {
-					//TODO: for now int only
-					name = fmt.Sprintf("COALESCE(%s, 0)", v.ColumnName)
-				}
-				names = append(names, name)
-				f.Set(newValPkey)
-			}
-			continue
-		}
-		for _, v := range table.Columns {
-			if v.FieldName != t.Name {
-				continue
-			}
-			names = append(names, v.Name)
-		}
-		ptrs = append(ptrs, f.Addr().Interface())
-	}
-
-	sqlReq := fmt.Sprintf(`SELECT %s FROM %s WHERE id = %d;`, strings.Join(names, ", "), table.Name, itemId)
-	row := c.db.QueryRow(sqlReq)
-
-	err = row.Scan(ptrs...)
-	if err != nil {
+	columns, targets, result := prepareRowScan(table)
+	sqlReq := fmt.Sprintf("SELECT %s FROM %s WHERE id = $1", strings.Join(columns, ", "), table.Name)
+	if err := c.db.QueryRow(sqlReq, itemID).Scan(targets...); err != nil {
 		log.Printf("%+v", err)
 		return nil, err
 	}
-
-	return newIndirect.Interface(), nil
+	return result.Interface(), nil
 }
 
 func getFilterParams(filter Filters, fieldName, name string, defaultValue interface{}) (string, interface{}, string, string) {
