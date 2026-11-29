@@ -96,7 +96,7 @@ filter := customOrm.Filters{
     },
     Order: customOrm.Order{
         Desc:   true, // Sort DESC
-        Fields: []string{"Id"}, // Sort by field names
+        Fields: []string{"Id"}, // Sort by mapped Go field or SQL column name
     },
     Limit:  10,
     Offset: 0,
@@ -105,5 +105,7 @@ filter := customOrm.Filters{
 
 corm.GetDataByValue(&DomainUser{Id: 1}, filter, false) // Returns interface{}, error
 ```
+
+Each entry in `Order.Fields` names a Go field mapped by a `customsql` tag or its SQL column. CustomORM returns an error for unknown fields in an ordered query.
 
 Feel free to adjust and expand upon these examples to suit your specific use cases.
