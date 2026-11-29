@@ -423,6 +423,33 @@ func getFilterParams(filter Filters, fieldName, name string, defaultValue interf
 	return fName, val, operand, postOperand
 }
 
+func resolveOrderColumns(table Table, fields []string) ([]string, error) {
+	byColumn := make(map[string]string)
+	byField := make(map[string]string)
+	for _, column := range table.Columns {
+		byColumn[strings.ToLower(column.Name)] = column.Name
+		byField[strings.ToLower(column.FieldName)] = column.Name
+	}
+	for _, foreignKey := range table.FKeys {
+		byColumn[strings.ToLower(foreignKey.ColumnName)] = foreignKey.ColumnName
+		byField[strings.ToLower(foreignKey.FieldName)] = foreignKey.ColumnName
+	}
+
+	columns := make([]string, len(fields))
+	for i, field := range fields {
+		key := strings.ToLower(strings.TrimSpace(field))
+		column, ok := byColumn[key]
+		if !ok {
+			column = byField[key]
+		}
+		if !isValidIdentifier(column) {
+			return nil, fmt.Errorf("unknown order column %q", field)
+		}
+		columns[i] = column
+	}
+	return columns, nil
+}
+
 func (c *CORM) GetDataByValue(s interface{}, filter Filters, asMap bool) (interface{}, error) {
 	if len(filter.Fields) == 0 {
 		return nil, errors.New("no values")
@@ -498,13 +525,17 @@ func (c *CORM) GetDataByValue(s interface{}, filter Filters, asMap bool) (interf
 		return nil, errors.New("no search values")
 	}
 
-	if len(filter.Order.Fields) > 0 {
+	if !filter.Count && len(filter.Order.Fields) > 0 {
+		columns, err := resolveOrderColumns(table, filter.Order.Fields)
+		if err != nil {
+			return nil, err
+		}
 		desc := "ASC"
 		if filter.Order.Desc {
 			desc = "DESC"
 		}
 
-		order = fmt.Sprintf("ORDER BY %s %s ", strings.Join(filter.Order.Fields, ", "), desc)
+		order = fmt.Sprintf("ORDER BY %s %s ", strings.Join(columns, ", "), desc)
 	} else if !asMap && (positionColumnName != "" || primaryKeyColumnName != "") {
 		var args []string
 		if primaryKeyColumnName != "" {

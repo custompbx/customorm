@@ -335,16 +335,17 @@ func GetTableName(i interface{}) string {
 
 	name = ToSnakeCase(name)
 
-	if !isValidTableName(name) {
+	if !isValidIdentifier(name) {
 		name = getType(i)
 		name = ToSnakeCase(name)
 	}
 	return name
 }
 
-func isValidTableName(name string) bool {
-	tableNameRegex := regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,63}$`)
-	return tableNameRegex.MatchString(name)
+var identifierPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]{0,63}$`)
+
+func isValidIdentifier(name string) bool {
+	return identifierPattern.MatchString(name)
 }
 
 // getType retrieves the type name of the variable
