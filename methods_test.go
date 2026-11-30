@@ -61,3 +61,16 @@ func TestGetDataByValueRejectsUnmappedSortFields(t *testing.T) {
 		}
 	}
 }
+
+func TestQuoteSQLIdentifiers(t *testing.T) {
+	got, err := quoteSQLIdentifiers("Custom_Table", "POSition", "select")
+	want := []string{`"custom_table"`, `"position"`, `"select"`}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("quoted identifiers = %v, error = %v; want %v", got, err, want)
+	}
+	for _, name := range []string{"", "schema.column", "column name"} {
+		if got, err := quoteSQLIdentifiers("valid", name); err == nil || got != nil {
+			t.Errorf("invalid identifier %q produced %v, error = %v", name, got, err)
+		}
+	}
+}

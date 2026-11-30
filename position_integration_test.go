@@ -19,8 +19,8 @@ func (*orderedTestParent) GetTableName() string { return "ordered_test_parents" 
 
 type orderedTestRow struct {
 	Id       int64              `customsql:"pkey:id"`
-	Position int64              `customsql:"position;position"`
-	Parent   *orderedTestParent `customsql:"fkey:parent_id"`
+	Position int64              `customsql:"POSition;position"`
+	Parent   *orderedTestParent `customsql:"fkey:Parent_ID"`
 	Owner    *orderedTestParent `customsql:"fkey:owner_id"`
 }
 
