@@ -35,6 +35,11 @@ func (c *CORM) CreateTable(s interface{}) bool {
 }
 
 func (c *CORM) InsertRow(s interface{}) (int64, error) {
+	return c.InsertRowContext(context.Background(), s)
+}
+
+// InsertRowContext inserts a row and honors cancellation while waiting for its parent lock.
+func (c *CORM) InsertRowContext(ctx context.Context, s interface{}) (int64, error) {
 	table, err := c.GetTable(s)
 	if err != nil {
 		return 0, err
@@ -70,7 +75,7 @@ func (c *CORM) InsertRow(s interface{}) (int64, error) {
 	}
 	tableName, columns := tableAndColumns[0], tableAndColumns[1:]
 
-	queryRow := c.db.QueryRow
+	queryRow := c.db.QueryRowContext
 	var tx *sql.Tx
 	if ordered {
 		parentIndex, err := positionParentIndex(table)
@@ -79,12 +84,12 @@ func (c *CORM) InsertRow(s interface{}) (int64, error) {
 		}
 		parent := table.FKeys[parentIndex]
 
-		tx, err = c.beginPositionUpdate()
+		tx, err = c.beginPositionUpdate(ctx)
 		if err != nil {
 			return 0, err
 		}
 		defer tx.Rollback()
-		if err := lockPositionParent(tx, parent, parent.ColumnValue); err != nil {
+		if err := lockPositionParent(ctx, tx, parent, parent.ColumnValue); err != nil {
 			return 0, err
 		}
 
@@ -92,19 +97,19 @@ func (c *CORM) InsertRow(s interface{}) (int64, error) {
 		parentPlaceholder := "$" + strconv.Itoa(parentIndex+1)
 		placeholders += ", (SELECT COALESCE(MAX(" + positionName + "), 0) + 1 FROM " + tableName +
 			" WHERE " + parentName + " = " + parentPlaceholder + ")"
-		queryRow = tx.QueryRow
+		queryRow = tx.QueryRowContext
 	}
 
 	query := "INSERT INTO " + tableName + " (" + strings.Join(columns, ", ") + ") VALUES (" + placeholders + ") RETURNING id"
-	if err := queryRow(query, values...).Scan(&id); err != nil {
-		return 0, err
+	if err := queryRow(ctx, query, values...).Scan(&id); err != nil {
+		return 0, queryContextError(ctx, err)
 	}
 	if id == 0 {
 		return 0, errors.New("no new id returned")
 	}
 	if tx != nil {
 		if err := tx.Commit(); err != nil {
-			return 0, err
+			return 0, queryContextError(ctx, err)
 		}
 	}
 	return id, nil
@@ -235,13 +240,18 @@ func (update rowUpdate) statement(tableName string) (string, []interface{}, erro
 }
 
 func (c *CORM) UpdateRow(s interface{}, onlyFields bool, fieldNames map[string]bool) error {
+	return c.UpdateRowContext(context.Background(), s, onlyFields, fieldNames)
+}
+
+// UpdateRowContext updates a row with the given context, including any position change.
+func (c *CORM) UpdateRowContext(ctx context.Context, s interface{}, onlyFields bool, fieldNames map[string]bool) error {
 	table, err := c.GetTable(s)
 	if err != nil {
 		return err
 	}
 	update := prepareRowUpdate(table, onlyFields, fieldNames)
 	if update.movePosition {
-		if err := c.MovePosition(table); err != nil || len(fieldNames) == 1 {
+		if err := c.MovePositionContext(ctx, table); err != nil || len(fieldNames) == 1 {
 			return err
 		}
 	}
@@ -249,14 +259,19 @@ func (c *CORM) UpdateRow(s interface{}, onlyFields bool, fieldNames map[string]b
 	if err != nil {
 		return err
 	}
-	_, err = c.db.Exec(query, args...)
-	return err
+	_, err = c.db.ExecContext(ctx, query, args...)
+	return queryContextError(ctx, err)
 }
 
 // UpdateRowReturning updates ordinary fields and returns the row from PostgreSQL.
 // Specify selected fields with onlyFields for models with a position column.
 // Use UpdateRow to move a row. A missing row returns sql.ErrNoRows.
 func (c *CORM) UpdateRowReturning(s interface{}, onlyFields bool, fieldNames map[string]bool) (interface{}, error) {
+	return c.UpdateRowReturningContext(context.Background(), s, onlyFields, fieldNames)
+}
+
+// UpdateRowReturningContext updates and reads back a row with the given context.
+func (c *CORM) UpdateRowReturningContext(ctx context.Context, s interface{}, onlyFields bool, fieldNames map[string]bool) (interface{}, error) {
 	table, err := c.GetTable(s)
 	if err != nil {
 		return nil, err
@@ -270,9 +285,9 @@ func (c *CORM) UpdateRowReturning(s interface{}, onlyFields bool, fieldNames map
 		return nil, err
 	}
 	columns, targets, result := prepareRowScan(table)
-	row := c.db.QueryRow(query+" RETURNING "+strings.Join(columns, ", "), args...)
+	row := c.db.QueryRowContext(ctx, query+" RETURNING "+strings.Join(columns, ", "), args...)
 	if err := row.Scan(targets...); err != nil {
-		return nil, err
+		return nil, queryContextError(ctx, err)
 	}
 	return result.Interface(), nil
 }
@@ -384,6 +399,11 @@ func prepareRowScan(table Table) (columns []string, targets []interface{}, resul
 }
 
 func (c *CORM) GetDataById(s interface{}, id int64) (interface{}, error) {
+	return c.GetDataByIdContext(context.Background(), s, id)
+}
+
+// GetDataByIdContext reads a row by ID with the given context.
+func (c *CORM) GetDataByIdContext(ctx context.Context, s interface{}, id int64) (interface{}, error) {
 	table, err := c.GetTable(s)
 	if err != nil {
 		return nil, err
@@ -399,9 +419,9 @@ func (c *CORM) GetDataById(s interface{}, id int64) (interface{}, error) {
 	}
 	columns, targets, result := prepareRowScan(table)
 	sqlReq := fmt.Sprintf("SELECT %s FROM %s WHERE id = $1", strings.Join(columns, ", "), table.Name)
-	if err := c.db.QueryRow(sqlReq, itemID).Scan(targets...); err != nil {
+	if err := c.db.QueryRowContext(ctx, sqlReq, itemID).Scan(targets...); err != nil {
 		log.Printf("%+v", err)
-		return nil, err
+		return nil, queryContextError(ctx, err)
 	}
 	return result.Interface(), nil
 }
@@ -473,6 +493,11 @@ func resolveOrderColumns(table Table, fields []string) ([]string, error) {
 }
 
 func (c *CORM) GetDataByValue(s interface{}, filter Filters, asMap bool) (interface{}, error) {
+	return c.GetDataByValueContext(context.Background(), s, filter, asMap)
+}
+
+// GetDataByValueContext reads matching rows with the given context.
+func (c *CORM) GetDataByValueContext(ctx context.Context, s interface{}, filter Filters, asMap bool) (interface{}, error) {
 	if len(filter.Fields) == 0 {
 		return nil, errors.New("no values")
 	}
@@ -598,22 +623,22 @@ func (c *CORM) GetDataByValue(s interface{}, filter Filters, asMap bool) (interf
 			where+strings.Join(wheres, " AND "),
 		)
 		var count int64
-		err = c.db.QueryRow(sqlReq, wheresArgs...).Scan(&count)
+		err = c.db.QueryRowContext(ctx, sqlReq, wheresArgs...).Scan(&count)
 		if err != nil {
 			log.Println(sqlReq)
 			log.Println(wheresArgs)
 			log.Printf("%+v", err)
-			return nil, err
+			return nil, queryContextError(ctx, err)
 		}
 		return []interface{}{count}, nil
 	}
 
-	results, err := c.db.Query(sqlReq, wheresArgs...)
+	results, err := c.db.QueryContext(ctx, sqlReq, wheresArgs...)
 	if err != nil {
 		log.Println(sqlReq)
 		log.Println(wheresArgs)
 		log.Printf("%+v", err)
-		return nil, err
+		return nil, queryContextError(ctx, err)
 	}
 	defer results.Close()
 	var res []interface{}
@@ -651,13 +676,16 @@ func (c *CORM) GetDataByValue(s interface{}, filter Filters, asMap bool) (interf
 		err = results.Scan(ptrs...)
 		if err != nil {
 			log.Printf("%+v", err)
-			return nil, err
+			return nil, queryContextError(ctx, err)
 		}
 		if asMap {
 			resMap[idPtr.Elem().Int()] = newIndirect.Interface()
 		} else {
 			res = append(res, newIndirect.Interface())
 		}
+	}
+	if err := results.Err(); err != nil {
+		return nil, queryContextError(ctx, err)
 	}
 	if asMap {
 		delete(resMap, 0)
@@ -704,12 +732,27 @@ func quoteSQLIdentifiers(names ...string) ([]string, error) {
 	return quoted, nil
 }
 
-func (c *CORM) beginPositionUpdate() (*sql.Tx, error) {
+func (c *CORM) beginPositionUpdate(ctx context.Context) (*sql.Tx, error) {
 	// A statement issued after waiting for the parent lock needs a fresh snapshot.
-	return c.db.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	tx, err := c.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	return tx, queryContextError(ctx, err)
 }
 
-func lockPositionParent(tx *sql.Tx, parent FKey, parentID interface{}) error {
+func queryContextError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if contextErr := ctx.Err(); contextErr != nil {
+		// lib/pq can return query_canceled or database/sql can already have rolled back.
+		var pgErr *pq.Error
+		if errors.Is(err, sql.ErrTxDone) || (errors.As(err, &pgErr) && pgErr.Code == "57014") {
+			return contextErr
+		}
+	}
+	return err
+}
+
+func lockPositionParent(ctx context.Context, tx *sql.Tx, parent FKey, parentID interface{}) error {
 	names, err := quoteSQLIdentifiers(parent.TableName, parent.TableColumnName)
 	if err != nil {
 		return err
@@ -717,10 +760,16 @@ func lockPositionParent(tx *sql.Tx, parent FKey, parentID interface{}) error {
 	tableName, key := names[0], names[1]
 	query := "SELECT " + key + " FROM " + tableName + " WHERE " + key + " = $1 FOR NO KEY UPDATE"
 	var lockedID int64
-	return tx.QueryRow(query, parentID).Scan(&lockedID)
+	err = tx.QueryRowContext(ctx, query, parentID).Scan(&lockedID)
+	return queryContextError(ctx, err)
 }
 
 func (c *CORM) MovePosition(table Table) error {
+	return c.MovePositionContext(context.Background(), table)
+}
+
+// MovePositionContext reorders a parent list in a transaction bound to ctx.
+func (c *CORM) MovePositionContext(ctx context.Context, table Table) error {
 	position, ok := positionColumn(table)
 	newPosition, _ := position.Value.(int64)
 	var id int64
@@ -744,7 +793,7 @@ func (c *CORM) MovePosition(table Table) error {
 	}
 	tableName, positionName, parentName := names[0], names[1], names[2]
 
-	tx, err := c.beginPositionUpdate()
+	tx, err := c.beginPositionUpdate(ctx)
 	if err != nil {
 		return err
 	}
@@ -752,23 +801,23 @@ func (c *CORM) MovePosition(table Table) error {
 
 	var parentID int64
 	findParent := "SELECT " + parentName + " FROM " + tableName + " WHERE id = $1"
-	if err := tx.QueryRow(findParent, id).Scan(&parentID); err != nil {
-		return err
+	if err := tx.QueryRowContext(ctx, findParent, id).Scan(&parentID); err != nil {
+		return queryContextError(ctx, err)
 	}
-	if err := lockPositionParent(tx, parent, parentID); err != nil {
+	if err := lockPositionParent(ctx, tx, parent, parentID); err != nil {
 		return err
 	}
 
 	var oldPosition int64
 	findPosition := "SELECT " + positionName + " FROM " + tableName + " WHERE id = $1 AND " + parentName + " = $2 FOR UPDATE"
-	if err := tx.QueryRow(findPosition, id, parentID).Scan(&oldPosition); err != nil {
-		return err
+	if err := tx.QueryRowContext(ctx, findPosition, id, parentID).Scan(&oldPosition); err != nil {
+		return queryContextError(ctx, err)
 	}
 	if oldPosition <= 0 {
 		return errors.New("invalid stored position")
 	}
 	if oldPosition == newPosition {
-		return tx.Commit()
+		return queryContextError(ctx, tx.Commit())
 	}
 
 	lower, upper, shift := newPosition, oldPosition, int64(1)
@@ -779,17 +828,17 @@ func (c *CORM) MovePosition(table Table) error {
 	// Park the affected positions so immediate unique constraints allow a shift.
 	park := "UPDATE " + tableName + " SET " + positionName + " = -" + positionName +
 		" WHERE " + parentName + " = $1 AND " + positionName + " BETWEEN $2 AND $3"
-	if _, err := tx.Exec(park, parentID, lower, upper); err != nil {
-		return err
+	if _, err := tx.ExecContext(ctx, park, parentID, lower, upper); err != nil {
+		return queryContextError(ctx, err)
 	}
 	reorder := "UPDATE " + tableName + " SET " + positionName +
 		" = CASE WHEN id = $2 THEN $3::bigint ELSE -" + positionName + " + $4 END" +
 		" WHERE " + parentName + " = $1 AND " + positionName + " BETWEEN $5 AND $6"
-	if _, err := tx.Exec(reorder, parentID, id, newPosition, shift, -upper, -lower); err != nil {
-		return err
+	if _, err := tx.ExecContext(ctx, reorder, parentID, id, newPosition, shift, -upper, -lower); err != nil {
+		return queryContextError(ctx, err)
 	}
 
-	return tx.Commit()
+	return queryContextError(ctx, tx.Commit())
 }
 
 func (c *CORM) GetDB() *sql.DB {

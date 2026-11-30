@@ -80,6 +80,10 @@ row, err := corm.UpdateRowReturning(&DomainUser{Id: 1, Name: "NewUserName"}, tru
 
 For models with a position column, select ordinary fields explicitly. Use `UpdateRow` for position changes.
 
+Use `InsertRowContext`, `UpdateRowContext`, or `MovePositionContext` to pass a request context or deadline. Cancellation while waiting for a lock rolls back the ordered operation. For example, `corm.UpdateRowContext(ctx, row, true, map[string]bool{"Position": true})` moves a row with the caller's deadline.
+
+`UpdateRowReturningContext`, `GetDataByIdContext`, and `GetDataByValueContext` accept the same context for saving and reading rows. Methods without the `Context` suffix use a background context.
+
 Run the PostgreSQL tests with `TEST_DATABASE_DSN` set to a test database.
 ### Deleting Rows
 
