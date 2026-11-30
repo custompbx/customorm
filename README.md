@@ -60,6 +60,8 @@ corm.InsertRow(&DomainUser{
 }) // Returns int64, error
 ```
 
+A field tagged `position` is scoped to its parent. CustomORM uses the `Parent` foreign key when present and the last required foreign key otherwise. A transaction locks that parent while inserting or moving a row.
+
 ### Updating Rows
 
 ```go
