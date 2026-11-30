@@ -1,6 +1,7 @@
 package customorm
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -42,57 +43,70 @@ func (c *CORM) InsertRow(s interface{}) (int64, error) {
 	var id int64
 	var names []string
 	var values []interface{}
-	var parentColumnName string
-	var parentIndex int
-
-	// Collect foreign key column names and values
-	for _, v := range table.FKeys {
-		if !v.IsNull && (v.ColumnValue == nil || v.ColumnValue == 0 || v.ColumnValue == "" || v.ColumnValue == false) {
+	for _, foreignKey := range table.FKeys {
+		if !foreignKey.IsNull && (foreignKey.ColumnValue == nil || foreignKey.ColumnValue == 0 || foreignKey.ColumnValue == "" || foreignKey.ColumnValue == false) {
 			return 0, errors.New("empty foreign key value")
 		}
-
-		if !v.IsNull {
-			parentColumnName = v.ColumnName
-			parentIndex = len(names) + 1
-		}
-
-		names = append(names, v.ColumnName)
-		values = append(values, v.ColumnValue)
+		names = append(names, foreignKey.ColumnName)
+		values = append(values, foreignKey.ColumnValue)
 	}
 
-	var positionSql string
-	var positionColumnName string
-
-	// Prepare position column SQL if necessary
-	for _, v := range table.Columns {
-		if v.Name == "id" {
+	for _, column := range table.Columns {
+		if column.Name == "id" || column.IsPosition {
 			continue
 		}
-		if v.IsPosition {
-			positionColumnName = v.Name
-			positionSql = fmt.Sprintf("(SELECT COALESCE((SELECT %s + 1 FROM %s WHERE %s = $%d ORDER BY %s DESC LIMIT 1), 1))", v.Name, table.Name, parentColumnName, parentIndex, v.Name)
-			continue
-		}
-		names = append(names, v.Name)
-		values = append(values, v.Value)
+		names = append(names, column.Name)
+		values = append(values, column.Value)
 	}
 
 	placeholders := ValuesPlaceholders(names)
-	// Append position column SQL to SQL request and update names
-	if len(names) != 0 && positionSql != "" {
-		positionSql = ", " + positionSql
-		names = append(names, positionColumnName)
+	position, ordered := positionColumn(table)
+	if ordered {
+		names = append(names, position.Name)
 	}
-	sqlReq := fmt.Sprintf("INSERT INTO %s(%s) VALUES(%s%s) returning id;", table.Name, strings.Join(names, ", "), placeholders, positionSql)
-
-	err = c.db.QueryRow(sqlReq, values...).Scan(&id)
+	tableAndColumns, err := quoteSQLIdentifiers(append([]string{table.Name}, names...)...)
 	if err != nil {
+		return 0, err
+	}
+	tableName, columns := tableAndColumns[0], tableAndColumns[1:]
+
+	queryRow := c.db.QueryRow
+	var tx *sql.Tx
+	if ordered {
+		parentIndex, err := positionParentIndex(table)
+		if err != nil {
+			return 0, err
+		}
+		parent := table.FKeys[parentIndex]
+
+		tx, err = c.beginPositionUpdate()
+		if err != nil {
+			return 0, err
+		}
+		defer tx.Rollback()
+		if err := lockPositionParent(tx, parent, parent.ColumnValue); err != nil {
+			return 0, err
+		}
+
+		positionName, parentName := columns[len(columns)-1], columns[parentIndex]
+		parentPlaceholder := "$" + strconv.Itoa(parentIndex+1)
+		placeholders += ", (SELECT COALESCE(MAX(" + positionName + "), 0) + 1 FROM " + tableName +
+			" WHERE " + parentName + " = " + parentPlaceholder + ")"
+		queryRow = tx.QueryRow
+	}
+
+	query := "INSERT INTO " + tableName + " (" + strings.Join(columns, ", ") + ") VALUES (" + placeholders + ") RETURNING id"
+	if err := queryRow(query, values...).Scan(&id); err != nil {
 		return 0, err
 	}
 	if id == 0 {
 		return 0, errors.New("no new id returned")
 	}
-
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+	}
 	return id, nil
 }
 
@@ -652,103 +666,130 @@ func (c *CORM) GetDataByValue(s interface{}, filter Filters, asMap bool) (interf
 	return res, nil
 }
 
-func (c *CORM) MovePosition(table Table) error {
-	var newPosition int64
-	var id int64
-	var positionColumnName string
+func positionColumn(table Table) (Column, bool) {
 	for _, column := range table.Columns {
 		if column.IsPosition {
-			newPosition, _ = column.Value.(int64)
-			positionColumnName = column.Name
+			return column, true
+		}
+	}
+	return Column{}, false
+}
+
+func positionParentIndex(table Table) (int, error) {
+	index := -1
+	for i, foreignKey := range table.FKeys {
+		if foreignKey.IsNull {
 			continue
 		}
+		if foreignKey.FieldName == "Parent" {
+			return i, nil
+		}
+		index = i
+	}
+	if index == -1 {
+		return 0, errors.New("no parent column for ordered rows")
+	}
+	return index, nil
+}
+
+func quoteSQLIdentifiers(names ...string) ([]string, error) {
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		if !isValidIdentifier(name) {
+			return nil, fmt.Errorf("invalid SQL identifier %q", name)
+		}
+		// Match PostgreSQL's case folding for the model's unquoted names.
+		quoted[i] = pq.QuoteIdentifier(strings.ToLower(name))
+	}
+	return quoted, nil
+}
+
+func (c *CORM) beginPositionUpdate() (*sql.Tx, error) {
+	// A statement issued after waiting for the parent lock needs a fresh snapshot.
+	return c.db.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+}
+
+func lockPositionParent(tx *sql.Tx, parent FKey, parentID interface{}) error {
+	names, err := quoteSQLIdentifiers(parent.TableName, parent.TableColumnName)
+	if err != nil {
+		return err
+	}
+	tableName, key := names[0], names[1]
+	query := "SELECT " + key + " FROM " + tableName + " WHERE " + key + " = $1 FOR NO KEY UPDATE"
+	var lockedID int64
+	return tx.QueryRow(query, parentID).Scan(&lockedID)
+}
+
+func (c *CORM) MovePosition(table Table) error {
+	position, ok := positionColumn(table)
+	newPosition, _ := position.Value.(int64)
+	var id int64
+	for _, column := range table.Columns {
 		if column.Name == "id" {
 			id, _ = column.Value.(int64)
-			continue
+			break
 		}
 	}
-	if newPosition == 0 || id == 0 {
-		return errors.New("no position or id column")
+	if !ok || newPosition <= 0 || id == 0 {
+		return errors.New("invalid position or row id")
 	}
-	parentColumnName := ""
-	var parentColumnValue int64
-	//TODO: needs to take not a just first one
-	for _, column := range table.FKeys {
-		if column.IsNull {
-			continue
-		}
-		parentColumnName = column.ColumnName
-		parentColumnValue, _ = column.ColumnValue.(int64)
-		break
-	}
-	if parentColumnName == "" {
-		return errors.New("no parent column name")
-	}
-
-	tr, err := c.db.Begin()
+	parentIndex, err := positionParentIndex(table)
 	if err != nil {
 		return err
 	}
-	defer tr.Rollback()
+	parent := table.FKeys[parentIndex]
+	names, err := quoteSQLIdentifiers(table.Name, position.Name, parent.ColumnName)
+	if err != nil {
+		return err
+	}
+	tableName, positionName, parentName := names[0], names[1], names[2]
+
+	tx, err := c.beginPositionUpdate()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var parentID int64
+	findParent := "SELECT " + parentName + " FROM " + tableName + " WHERE id = $1"
+	if err := tx.QueryRow(findParent, id).Scan(&parentID); err != nil {
+		return err
+	}
+	if err := lockPositionParent(tx, parent, parentID); err != nil {
+		return err
+	}
 
 	var oldPosition int64
-	if parentColumnValue == 0 {
-		err = tr.QueryRow(fmt.Sprintf(`SELECT %s, %s FROM %s WHERE id = $1`, positionColumnName, parentColumnName, table.Name), id).Scan(&oldPosition, &parentColumnValue)
-		if err != nil {
-			return err
-		}
+	findPosition := "SELECT " + positionName + " FROM " + tableName + " WHERE id = $1 AND " + parentName + " = $2 FOR UPDATE"
+	if err := tx.QueryRow(findPosition, id, parentID).Scan(&oldPosition); err != nil {
+		return err
 	}
-	if parentColumnValue == 0 {
-		return errors.New("no parent column")
+	if oldPosition <= 0 {
+		return errors.New("invalid stored position")
+	}
+	if oldPosition == newPosition {
+		return tx.Commit()
 	}
 
-	if oldPosition == 0 {
-		err = tr.QueryRow(fmt.Sprintf(`SELECT %s FROM %s WHERE id = $1`, positionColumnName, table.Name), id).Scan(&oldPosition)
-		if err != nil {
-			return err
-		}
-	}
-	if oldPosition == 0 {
-		return errors.New("row not found")
-	}
-	pos1 := newPosition
-	pos2 := newPosition + 1
-
-	if oldPosition > newPosition {
-		pos1 = newPosition - 1
-		pos2 = newPosition
+	lower, upper, shift := newPosition, oldPosition, int64(1)
+	if oldPosition < newPosition {
+		lower, upper, shift = oldPosition, newPosition, -1
 	}
 
-	_, err = tr.Exec(fmt.Sprintf(`UPDATE %s SET %s = (%s + 1)*-1 WHERE %s = $1 AND %s > $2`, table.Name, positionColumnName, positionColumnName, parentColumnName, positionColumnName),
-		parentColumnValue, pos1)
-	if err != nil {
+	// Park the affected positions so immediate unique constraints allow a shift.
+	park := "UPDATE " + tableName + " SET " + positionName + " = -" + positionName +
+		" WHERE " + parentName + " = $1 AND " + positionName + " BETWEEN $2 AND $3"
+	if _, err := tx.Exec(park, parentID, lower, upper); err != nil {
 		return err
 	}
-	_, err = tr.Exec(fmt.Sprintf(`UPDATE %s SET %s = (%s)*-1 WHERE %s < 0`, table.Name, positionColumnName, positionColumnName, positionColumnName))
-	if err != nil {
-		return err
-	}
-	_, err = tr.Exec(fmt.Sprintf(`UPDATE %s SET %s = $2 WHERE id = $1`, table.Name, positionColumnName),
-		id, pos2)
-	if err != nil {
-		return err
-	}
-	_, err = tr.Exec(fmt.Sprintf(`UPDATE %s SET %s = (%s - 1)*-1 WHERE %s = $1 AND %s > $2`, table.Name, positionColumnName, positionColumnName, parentColumnName, positionColumnName),
-		parentColumnValue, oldPosition)
-	if err != nil {
-		return err
-	}
-	_, err = tr.Exec(fmt.Sprintf(`UPDATE %s SET %s = (%s)*-1 WHERE %s < 0`, table.Name, positionColumnName, positionColumnName, positionColumnName))
-	if err != nil {
+	reorder := "UPDATE " + tableName + " SET " + positionName +
+		" = CASE WHEN id = $2 THEN $3::bigint ELSE -" + positionName + " + $4 END" +
+		" WHERE " + parentName + " = $1 AND " + positionName + " BETWEEN $5 AND $6"
+	if _, err := tx.Exec(reorder, parentID, id, newPosition, shift, -upper, -lower); err != nil {
 		return err
 	}
 
-	err = tr.Commit()
-	if err != nil {
-		return err
-	}
-
-	return err
+	return tx.Commit()
 }
 
 func (c *CORM) GetDB() *sql.DB {
