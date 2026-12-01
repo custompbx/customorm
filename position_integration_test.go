@@ -163,6 +163,87 @@ func TestPositionOperationsRespectContext(t *testing.T) {
 	assertPositionOrder(t, database, parentID, second, first, appended)
 }
 
+func TestOrderedUpdateIsAtomicPostgreSQL(t *testing.T) {
+	database, applicationName := openPositionTestDatabase(t)
+	orm := Init(database)
+	parent := &orderedTestParent{Id: 1}
+	const originalOwnerID = 99
+	insert := func() int64 {
+		t.Helper()
+		id, err := orm.InsertRow(&orderedTestRow{Parent: parent, Owner: &orderedTestParent{Id: originalOwnerID}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	first, second := insert(), insert()
+	save := func(ctx context.Context, ownerID int64) error {
+		row := &orderedTestRow{Id: second, Position: 1, Owner: &orderedTestParent{Id: ownerID}}
+		return orm.UpdateRowContext(ctx, row, true, map[string]bool{"Position": true, "Owner": true})
+	}
+	assertOwner := func(want int64) {
+		t.Helper()
+		var ownerID int64
+		if err := database.QueryRow("SELECT owner_id FROM ordered_test_rows WHERE id = $1", second).Scan(&ownerID); err != nil {
+			t.Fatal(err)
+		}
+		if ownerID != want {
+			t.Fatalf("row %d owner = %d, want %d", second, ownerID, want)
+		}
+	}
+
+	err := save(context.Background(), 1000)
+	var pgErr *pq.Error
+	if !errors.As(err, &pgErr) || pgErr.Code != "23503" {
+		t.Fatalf("invalid owner returned %v, want a foreign key violation", err)
+	}
+	assertPositionOrder(t, database, parent.Id, first, second)
+	assertOwner(originalOwnerID)
+
+	const blockedOwnerID = 3
+	gate, err := database.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Rollback()
+	var lockedID int64
+	if err := gate.QueryRow("SELECT id FROM ordered_test_parents WHERE id = $1 FOR UPDATE", blockedOwnerID).Scan(&lockedID); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	result := startPositionOperation(func() error { return save(ctx, blockedOwnerID) })
+	waitForPositionLocks(t, database, applicationName, 1)
+	assertPositionOrder(t, database, parent.Id, first, second)
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("blocked field update returned %v, want %v", err, context.Canceled)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("canceled field update still waiting for the foreign key row")
+	}
+	assertPositionOrder(t, database, parent.Id, first, second)
+	assertOwner(originalOwnerID)
+
+	if err := gate.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := save(context.Background(), blockedOwnerID); err != nil {
+		t.Fatal(err)
+	}
+	assertPositionOrder(t, database, parent.Id, second, first)
+	assertOwner(blockedOwnerID)
+
+	if err := save(context.Background(), originalOwnerID); err != nil {
+		t.Fatal(err)
+	}
+	assertPositionOrder(t, database, parent.Id, second, first)
+	assertOwner(originalOwnerID)
+}
+
 func openPositionTestDatabase(t *testing.T) (*sql.DB, string) {
 	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_DSN")

@@ -243,7 +243,7 @@ func (c *CORM) UpdateRow(s interface{}, onlyFields bool, fieldNames map[string]b
 	return c.UpdateRowContext(context.Background(), s, onlyFields, fieldNames)
 }
 
-// UpdateRowContext updates a row with the given context, including any position change.
+// UpdateRowContext updates a row with the given context. Position and field changes commit together.
 func (c *CORM) UpdateRowContext(ctx context.Context, s interface{}, onlyFields bool, fieldNames map[string]bool) error {
 	table, err := c.GetTable(s)
 	if err != nil {
@@ -251,9 +251,7 @@ func (c *CORM) UpdateRowContext(ctx context.Context, s interface{}, onlyFields b
 	}
 	update := prepareRowUpdate(table, onlyFields, fieldNames)
 	if update.movePosition {
-		if err := c.MovePositionContext(ctx, table); err != nil || len(fieldNames) == 1 {
-			return err
-		}
+		return c.updateOrderedRow(ctx, table, update)
 	}
 	query, args, err := update.statement(table.Name)
 	if err != nil {
@@ -770,6 +768,10 @@ func (c *CORM) MovePosition(table Table) error {
 
 // MovePositionContext reorders a parent list in a transaction bound to ctx.
 func (c *CORM) MovePositionContext(ctx context.Context, table Table) error {
+	return c.updateOrderedRow(ctx, table, rowUpdate{})
+}
+
+func (c *CORM) updateOrderedRow(ctx context.Context, table Table, update rowUpdate) error {
 	position, ok := positionColumn(table)
 	newPosition, _ := position.Value.(int64)
 	var id int64
@@ -816,28 +818,35 @@ func (c *CORM) MovePositionContext(ctx context.Context, table Table) error {
 	if oldPosition <= 0 {
 		return errors.New("invalid stored position")
 	}
-	if oldPosition == newPosition {
-		return queryContextError(ctx, tx.Commit())
+	if oldPosition != newPosition {
+		lower, upper, shift := newPosition, oldPosition, int64(1)
+		if oldPosition < newPosition {
+			lower, upper, shift = oldPosition, newPosition, -1
+		}
+
+		// Park the affected positions so immediate unique constraints allow a shift.
+		park := "UPDATE " + tableName + " SET " + positionName + " = -" + positionName +
+			" WHERE " + parentName + " = $1 AND " + positionName + " BETWEEN $2 AND $3"
+		if _, err := tx.ExecContext(ctx, park, parentID, lower, upper); err != nil {
+			return queryContextError(ctx, err)
+		}
+		reorder := "UPDATE " + tableName + " SET " + positionName +
+			" = CASE WHEN id = $2 THEN $3::bigint ELSE -" + positionName + " + $4 END" +
+			" WHERE " + parentName + " = $1 AND " + positionName + " BETWEEN $5 AND $6"
+		if _, err := tx.ExecContext(ctx, reorder, parentID, id, newPosition, shift, -upper, -lower); err != nil {
+			return queryContextError(ctx, err)
+		}
 	}
 
-	lower, upper, shift := newPosition, oldPosition, int64(1)
-	if oldPosition < newPosition {
-		lower, upper, shift = oldPosition, newPosition, -1
+	if len(update.columns) > 0 {
+		query, args, err := update.statement(table.Name)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return queryContextError(ctx, err)
+		}
 	}
-
-	// Park the affected positions so immediate unique constraints allow a shift.
-	park := "UPDATE " + tableName + " SET " + positionName + " = -" + positionName +
-		" WHERE " + parentName + " = $1 AND " + positionName + " BETWEEN $2 AND $3"
-	if _, err := tx.ExecContext(ctx, park, parentID, lower, upper); err != nil {
-		return queryContextError(ctx, err)
-	}
-	reorder := "UPDATE " + tableName + " SET " + positionName +
-		" = CASE WHEN id = $2 THEN $3::bigint ELSE -" + positionName + " + $4 END" +
-		" WHERE " + parentName + " = $1 AND " + positionName + " BETWEEN $5 AND $6"
-	if _, err := tx.ExecContext(ctx, reorder, parentID, id, newPosition, shift, -upper, -lower); err != nil {
-		return queryContextError(ctx, err)
-	}
-
 	return queryContextError(ctx, tx.Commit())
 }
 

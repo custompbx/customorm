@@ -78,7 +78,7 @@ Use `UpdateRowReturning` to read the updated row from the same PostgreSQL statem
 row, err := corm.UpdateRowReturning(&DomainUser{Id: 1, Name: "NewUserName"}, true, map[string]bool{"Name": true})
 ```
 
-For models with a position column, select ordinary fields explicitly. Use `UpdateRow` for position changes.
+For models with a position column, use `UpdateRowReturning` with an explicit selection of ordinary fields. Use `UpdateRow` for position changes. If one update includes the position and other fields, both changes commit in the same transaction.
 
 Use `InsertRowContext`, `UpdateRowContext`, or `MovePositionContext` to pass a request context or deadline. Cancellation while waiting for a lock rolls back the ordered operation. For example, `corm.UpdateRowContext(ctx, row, true, map[string]bool{"Position": true})` moves a row with the caller's deadline.
 
