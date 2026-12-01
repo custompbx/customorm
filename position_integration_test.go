@@ -1,7 +1,9 @@
 package customorm
 
 import (
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -99,6 +101,66 @@ func TestConcurrentPositionChangesPostgreSQL(t *testing.T) {
 		finishPositionOperation(t, added)
 		assertPositionOrder(t, database, 4, ids[2], ids[0], ids[1], appended)
 	})
+}
+
+func TestPositionOperationsRespectContext(t *testing.T) {
+	database, applicationName := openPositionTestDatabase(t)
+	orm := Init(database)
+	const parentID = 1
+	insert := func(ctx context.Context) (int64, error) {
+		return orm.InsertRowContext(ctx, &orderedTestRow{
+			Parent: &orderedTestParent{Id: parentID},
+			Owner:  &orderedTestParent{Id: 99},
+		})
+	}
+	first, err := insert(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := insert(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	move := func(ctx context.Context) error {
+		return orm.UpdateRowContext(ctx, &orderedTestRow{Id: second, Position: 1}, true, map[string]bool{"Position": true})
+	}
+
+	gate := holdPositionList(t, database, parentID)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	moveResult := startPositionOperation(func() error { return move(ctx) })
+	insertResult := startPositionOperation(func() error {
+		_, err := insert(ctx)
+		return err
+	})
+	waitForPositionLocks(t, database, applicationName, 2)
+	cancel()
+
+	for _, result := range []<-chan error{moveResult, insertResult} {
+		select {
+		case err := <-result:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("blocked operation returned %v; want %v", err, context.Canceled)
+			}
+		case <-time.After(4 * time.Second):
+			t.Fatal("canceled operation still waiting for the parent lock")
+		}
+	}
+	assertPositionOrder(t, database, parentID, first, second)
+
+	if err := gate.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	retryCtx, cancelRetry := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancelRetry()
+	if err := move(retryCtx); err != nil {
+		t.Fatal(err)
+	}
+	appended, err := insert(retryCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertPositionOrder(t, database, parentID, second, first, appended)
 }
 
 func openPositionTestDatabase(t *testing.T) (*sql.DB, string) {
